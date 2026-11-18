@@ -28,11 +28,15 @@ class ScriptInterceptor extends Interceptor {
 
   @override
   Future<HttpRequest?> onRequest(HttpRequest request) async {
-    //脚本替换
-    var scriptManager = await ScriptManager.instance;
-    HttpRequest? httpRequest = await scriptManager.runScript(request);
-    if (httpRequest == null) {
-      return null;
+    try {
+      //脚本替换
+      var scriptManager = await ScriptManager.instance;
+      HttpRequest? httpRequest = await scriptManager.runScript(request);
+      if (httpRequest == null) {
+        return null;
+      }
+    } catch (e, t) {
+      logger.e('[${request.requestId}] 执行请求脚本异常 ', error: e, stackTrace: t);
     }
     return request;
   }

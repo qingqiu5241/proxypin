@@ -5,7 +5,7 @@
 /// HPACK specification. See here for more information:
 ///   https://tools.ietf.org/html/draft-ietf-httpbis-header-compression-10
 
-import 'dart:convert' show ascii;
+import 'dart:convert' show ascii, latin1;
 import 'dart:typed_data';
 
 import '../../../util/byte_utils.dart';
@@ -39,6 +39,27 @@ class HPackContext {
 }
 
 /// A HTTP/2 header.
+/// Encode a header field without throwing.
+///
+/// HTTP/1.1 and HPACK header values are bytes, not arbitrary Dart strings.
+/// Script errors and upstream headers can contain CR/LF or non-latin1 text
+/// (for example a Windows path error). [latin1.encode] throws on those, and
+/// that exception aborts the whole HTTP/2 connection, so the client never
+/// receives the body. Illegal bytes are dropped; other non-latin1 characters
+/// become '?'.
+List<int> encodeHttpHeaderField(String value) {
+  final out = <int>[];
+  for (final unit in value.codeUnits) {
+    if (unit == 0x00 || unit == 0x0A || unit == 0x0D || unit == 0x7F) continue;
+    if (unit == 0x09 || (unit >= 0x20 && unit <= 0xFF)) {
+      out.add(unit);
+      continue;
+    }
+    out.add(0x3F);
+  }
+  return out;
+}
+
 class Header {
   final List<int> name;
   final List<int> value;
@@ -46,15 +67,15 @@ class Header {
 
   Header(this.name, this.value, {this.neverIndexed = false});
 
-  String get nameString => ascii.decode(name);
+  String get nameString => latin1.decode(name);
 
-  String get valueString => ascii.decode(value);
+  String get valueString => latin1.decode(value);
 
   factory Header.ascii(String name, String value) {
     // Specs: `However, header field names MUST be converted to lowercase prior
     // to their encoding in HTTP/2. A request or response containing uppercase
     // header field names MUST be treated as malformed (Section 8.1.2.6).`
-    return Header(ascii.encode(name.toLowerCase()), ascii.encode(value));
+    return Header(encodeHttpHeaderField(name.toLowerCase()), encodeHttpHeaderField(value));
   }
 
 }

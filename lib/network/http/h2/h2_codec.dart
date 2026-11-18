@@ -16,8 +16,6 @@
 
 import 'dart:math';
 import 'dart:typed_data';
-import 'dart:convert' show latin1;
-
 import 'package:proxypin/network/channel/channel_context.dart';
 import 'package:proxypin/network/channel/host_port.dart';
 import 'package:proxypin/network/http/codec.dart';
@@ -619,24 +617,12 @@ class Http2RequestDecoder extends Http2Codec<HttpRequest> {
       final lower = key.toLowerCase();
       if (forbidden.contains(lower)) return;
       for (var value in values) {
-        // 用 latin1 编码：h2 header value 是 opaque bytes，Cookie 或
-        // Content-Disposition 里可能出现非 ASCII 字符，用 ascii.encode 会抛异常。
-        // 但要剥离 NUL/CR/LF（h2 禁止），避免 header injection 或 upstream 解析错误。
-        final valueBytes = _sanitizeHeaderValue(latin1.encode(value));
-        headers.add(Header(latin1.encode(lower), valueBytes));
+        // 不直接 latin1.encode：脚本错误或 Content-Disposition 里的非 latin1 / CR/LF
+        // 会抛异常，并拆掉整条 HTTP/2 连接。
+        headers.add(Header(encodeHttpHeaderField(lower), encodeHttpHeaderField(value)));
       }
     });
     return headers;
-  }
-
-  static Uint8List _sanitizeHeaderValue(Uint8List bytes) {
-    for (final b in bytes) {
-      if (b == 0x00 || b == 0x0A || b == 0x0D) {
-        // 有非法字节才走 copy 路径
-        return Uint8List.fromList(bytes.where((c) => c != 0x00 && c != 0x0A && c != 0x0D).toList());
-      }
-    }
-    return bytes;
   }
 }
 

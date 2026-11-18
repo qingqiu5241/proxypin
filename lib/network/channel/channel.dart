@@ -65,6 +65,8 @@ class Channel {
   //是否写入中
   bool isWriting = false;
 
+  Future<void>? _closeFuture;
+
   Object? error; //异常
   //是否使用代理
   bool useProxy = false;
@@ -162,11 +164,15 @@ class Channel {
   ///写入并关闭此channel
   Future<void> writeAndClose(ChannelContext channelContext, Object obj) async {
     await write(channelContext, obj);
-    close();
+    await close();
   }
 
   ///关闭此channel
-  void close() async {
+  Future<void> close() {
+    return _closeFuture ??= _closeInternal();
+  }
+
+  Future<void> _closeInternal() async {
     if (isClosed) {
       return;
     }

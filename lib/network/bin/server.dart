@@ -56,6 +56,8 @@ class ProxyServer {
   //配置
   final Configuration configuration;
 
+  bool _systemProxyApplied = false;
+
   ProxyServer(this.configuration) {
     current = this;
   }
@@ -120,12 +122,12 @@ class ProxyServer {
 
   /// 停止代理服务
   Future<Server?> stop() async {
-    if (!isRunning) {
-      return server;
+    if (_systemProxyApplied || configuration.enableSystemProxy) {
+      await setSystemProxyEnable(false);
     }
 
-    if (configuration.enableSystemProxy) {
-      await setSystemProxyEnable(false);
+    if (!isRunning) {
+      return server;
     }
     logger.i("stop on $port");
     await server?.stop();
@@ -138,13 +140,11 @@ class ProxyServer {
       return;
     }
 
-    //关闭系统代理 恢复成外部代理地址
-    if (!enable && configuration.externalProxy?.enabled == true) {
-      await SystemProxy.setSystemProxy(configuration.externalProxy!.port!, enableSsl, configuration.proxyPassDomains);
-      return;
+    if (enable) {
+      _systemProxyApplied = true;
     }
-
     await SystemProxy.setSystemProxyEnable(port, enable, enableSsl, passDomains: configuration.proxyPassDomains);
+    _systemProxyApplied = enable;
   }
 
   /// 重启代理服务

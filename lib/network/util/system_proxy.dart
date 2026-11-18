@@ -318,6 +318,14 @@ class WindowsSystemProxy extends SystemProxy {
   @override
   Future<void> _setProxyEnable(bool proxyEnable, bool sslSetting) async {
     await _internetSettings('add', ['ProxyEnable', '/t', 'REG_DWORD', '/f', '/d', proxyEnable ? '1' : '0']);
+    if (proxyEnable) {
+      return;
+    }
+    try {
+      await ProxyManager().cleanSystemProxy();
+    } catch (e, st) {
+      logger.e('cleanSystemProxy failed', error: e, stackTrace: st);
+    }
   }
 
   ///获取系统代理
@@ -403,11 +411,4 @@ class LinuxSystemProxy extends SystemProxy {
     }
     return null;
   }
-}
-
-void main() async {
-  // single instance
-  ProxyManager manager = ProxyManager();
-// set a http proxy
-  await manager.setAsSystemProxy(ProxyTypes.http, "127.0.0.1", 1087);
 }

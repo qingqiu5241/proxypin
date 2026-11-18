@@ -31,6 +31,7 @@ import 'package:proxypin/network/socks/socks5.dart';
 import 'package:proxypin/network/util/attribute_keys.dart';
 import 'package:proxypin/network/util/crts.dart';
 import 'package:proxypin/network/util/logger.dart';
+import 'package:proxypin/network/util/real_dns.dart';
 import 'package:proxypin/network/util/process_info.dart';
 import 'package:proxypin/network/util/tls.dart';
 
@@ -149,14 +150,18 @@ class Server extends Network {
       channelContext.putAttribute(AttributeKeys.remote, HostAndPort.of(configuration.remoteHost!));
     }
 
+    HostAndPort? hostAndPort = channelContext.host;
+
     //外部代理信息
     if (configuration.externalProxy?.enabled == true) {
-      ProxyInfo externalProxy = configuration.externalProxy!;
+      ProxyInfo? externalProxy = hostAndPort?.host == null
+          ? configuration.externalProxy!
+          : configuration.externalProxy!.pick(host: hostAndPort?.host);
       channelContext.putAttribute(AttributeKeys.proxyInfo, externalProxy);
 
-      if (externalProxy.capturePacket == false) {
+      if (externalProxy?.capturePacket == false) {
         //不抓包直接转发
-        channelContext.putAttribute(AttributeKeys.remote, HostAndPort.host(externalProxy.host, externalProxy.port!));
+        channelContext.putAttribute(AttributeKeys.remote, HostAndPort.host(externalProxy!.host, externalProxy.port!));
       }
     }
 
@@ -166,8 +171,6 @@ class Server extends Network {
       channel.dispatcher.channelRead(channelContext, channel, data);
       return;
     }
-
-    HostAndPort? hostAndPort = channelContext.host;
 
     //黑名单 或 没开启https 直接转发
     if ((HostFilter.filter(hostAndPort?.host)) || (hostAndPort?.isSsl() == true && configuration.enableSsl == false)) {
@@ -322,8 +325,8 @@ class Client extends Network {
   }
 
   Future<Channel> connect(HostAndPort hostAndPort, ChannelContext channelContext,
-      {Duration timeout = const Duration(seconds: 3)}) async {
-    String host = _stripIPv6Brackets(hostAndPort.host);
+      {Duration timeout = const Duration(seconds: 15)}) async {
+    String host = await _connectHost(_stripIPv6Brackets(hostAndPort.host));
 
     // logger.d('Connecting to $host:${hostAndPort.port}');
     return Socket.connect(host, hostAndPort.port, timeout: timeout).then((socket) {
@@ -336,11 +339,26 @@ class Client extends Network {
     });
   }
 
+  /// 系统 DNS 被 fake-ip 劫持时，IPv6-only 域名没有可映射的 A 记录。
+  /// 这种情况下改连公共 DNS 查到的 AAAA，SNI 仍用原域名。
+  static Future<String> _connectHost(String host) async {
+    try {
+      final ipv6 = await RealDns.ipv6OnlyBypass(host);
+      if (ipv6 != null) {
+        logger.i('fake-ip cannot reach IPv6-only $host, connecting ${ipv6.address}');
+        return ipv6.address;
+      }
+    } catch (e) {
+      logger.d('fake-ip bypass lookup failed for $host: $e');
+    }
+    return host;
+  }
+
   /// ssl连接
   Future<Channel> secureConnect(HostAndPort hostAndPort, ChannelContext channelContext) async {
     SecurityContext? context = await ClientCertManager.securityContextForHost(hostAndPort.host);
-    return SecureSocket.connect(_stripIPv6Brackets(hostAndPort.host), hostAndPort.port,
-        context: context, timeout: const Duration(seconds: 3), onBadCertificate: (certificate) => true).then((socket) {
+    return SecureSocket.connect(await _connectHost(_stripIPv6Brackets(hostAndPort.host)), hostAndPort.port,
+        context: context, timeout: const Duration(seconds: 15), onBadCertificate: (certificate) => true).then((socket) {
       var channel = Channel(socket);
       channelContext.serverChannel = channel;
       return listen(channel, channelContext);

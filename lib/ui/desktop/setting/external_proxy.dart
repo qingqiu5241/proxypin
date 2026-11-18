@@ -13,10 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import 'dart:io';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:proxypin/l10n/app_localizations.dart';
 import 'package:proxypin/network/bin/configuration.dart';
 import 'package:proxypin/network/channel/host_port.dart';
@@ -38,8 +35,17 @@ class ExternalProxyDialog extends StatefulWidget {
 class _ExternalProxyDialogState extends State<ExternalProxyDialog> {
   final formKey = GlobalKey<FormState>();
   late ProxyInfo externalProxy;
+  final proxiesController = TextEditingController();
+  final ruleProxiesController = TextEditingController();
+  late bool tlsEnabled;
+  final tlsDefaultController = TextEditingController();
+  final tlsRulesController = TextEditingController();
 
   AppLocalizations get localizations => AppLocalizations.of(context)!;
+
+  bool get hasBatchProxy =>
+      ProxyInfo.parseLines(proxiesController.text).isNotEmpty ||
+      ProxyInfo.parseRules(ruleProxiesController.text).isNotEmpty;
 
   @override
   void initState() {
@@ -48,12 +54,28 @@ class _ExternalProxyDialogState extends State<ExternalProxyDialog> {
     if (widget.configuration.externalProxy != null) {
       externalProxy = ProxyInfo.fromJson(widget.configuration.externalProxy!.toJson());
     }
+    proxiesController.text = externalProxy.formatProxies();
+    if (proxiesController.text.isEmpty && externalProxy.port != null) {
+      proxiesController.text = externalProxy.formatLine();
+    }
+    ruleProxiesController.text = externalProxy.formatRules();
+    tlsEnabled = widget.configuration.tlsImpersonationEnabled;
+    tlsDefaultController.text = widget.configuration.tlsDefaultImpersonate;
+    tlsRulesController.text =
+        widget.configuration.tlsRules.map((rule) => '[${rule.hostPattern}]\n${rule.impersonate}').join('\n\n');
+  }
+
+  @override
+  void dispose() {
+    proxiesController.dispose();
+    ruleProxiesController.dispose();
+    tlsDefaultController.dispose();
+    tlsRulesController.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    bool isCN = Localizations.localeOf(context) == const Locale.fromSubtags(languageCode: 'zh');
-
     return AlertDialog(
         scrollable: true,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10.0)),
@@ -78,137 +100,121 @@ class _ExternalProxyDialogState extends State<ExternalProxyDialog> {
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               const SizedBox(height: 10),
               Row(children: [
-                Expanded(child: Text("${localizations.enable}：")),
+                Expanded(child: Text('${localizations.enable}:')),
                 Expanded(
                     child: SwitchWidget(
                   value: externalProxy.enabled,
                   scale: 0.85,
                   onChanged: (val) {
                     externalProxy.enabled = val;
+                    if (val) externalProxy.resetSticky();
                   },
                 ))
               ]),
-
-              const SizedBox(height: 3),
-              Text(localizations.externalProxyServer, style: const TextStyle(fontWeight: FontWeight.w500)),
+              Row(children: [
+                const Expanded(child: Text('\u56fa\u5b9a\u4e00\u6761\u4ee3\u7406')),
+                Expanded(
+                    child: SwitchWidget(
+                  value: externalProxy.sticky,
+                  scale: 0.85,
+                  onChanged: (val) {
+                    externalProxy.sticky = val;
+                    externalProxy.resetSticky();
+                  },
+                ))
+              ]),
               const SizedBox(height: 10),
-              SizedBox(
-                  height: 36,
-                  child: Row(children: [
-                    Expanded(
-                        child: TextFormField(
-                      initialValue: externalProxy.host,
-                      validator: (val) => val == null || val.isEmpty ? localizations.cannotBeEmpty : null,
-                      onChanged: (val) => externalProxy.host = val,
-                      decoration: const InputDecoration(
-                        contentPadding: EdgeInsets.symmetric(horizontal: 8),
-                        hintText: 'Host',
-                        hintStyle: TextStyle(color: Colors.grey),
-                        border: OutlineInputBorder(),
-                      ),
-                    )),
-                    const SizedBox(child: Text(' : ', style: TextStyle(fontSize: 22))),
-                    SizedBox(
-                        width: 65,
-                        child: TextFormField(
-                          initialValue: externalProxy.port?.toString() ?? '',
-                          inputFormatters: <TextInputFormatter>[
-                            LengthLimitingTextInputFormatter(5),
-                            FilteringTextInputFormatter.allow(RegExp("[0-9]"))
-                          ],
-                          onChanged: (val) => externalProxy.port = int.parse(val),
-                          validator: (val) => val == null || val.isEmpty ? localizations.cannotBeEmpty : null,
-                          decoration: const InputDecoration(
-                            contentPadding: EdgeInsets.symmetric(horizontal: 8),
-                            hintText: 'Port',
-                            hintStyle: TextStyle(color: Colors.grey),
-                            border: OutlineInputBorder(),
-                          ),
-                        ))
-                  ])),
-
-              //认证
-              const SizedBox(height: 15),
-              Text(localizations.externalProxyAuth, style: const TextStyle(fontWeight: FontWeight.w500)),
+              const Text('\u9ed8\u8ba4\u4ee3\u7406\u6c60', style: TextStyle(fontWeight: FontWeight.w500)),
+              const SizedBox(height: 8),
+              TextFormField(
+                controller: proxiesController,
+                minLines: 3,
+                maxLines: 6,
+                validator: (_) => externalProxy.enabled && !hasBatchProxy ? localizations.cannotBeEmpty : null,
+                decoration: const InputDecoration(
+                  hintText: '\u4e00\u884c\u4e00\u4e2a: host:port:user:pass\n127.0.0.1:8080',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  border: OutlineInputBorder(),
+                ),
+              ),
               const SizedBox(height: 10),
-              SizedBox(
-                  height: 36,
-                  child: Row(children: [
-                    SizedBox(
-                        width: isCN ? 65 : 85,
-                        child: Text('${localizations.username}：', style: const TextStyle(fontWeight: FontWeight.w300))),
-                    Expanded(
-                        child: TextFormField(
-                      initialValue: externalProxy.username,
-                      onChanged: (val) => externalProxy.username = val,
-                      decoration: const InputDecoration(
-                        contentPadding: EdgeInsets.symmetric(horizontal: 8),
-                        border: OutlineInputBorder(),
-                      ),
-                    ))
-                  ])),
+              const Text('\u57df\u540d\u4ee3\u7406\u6c60', style: TextStyle(fontWeight: FontWeight.w500)),
+              const SizedBox(height: 8),
+              TextFormField(
+                controller: ruleProxiesController,
+                minLines: 3,
+                maxLines: 8,
+                decoration: const InputDecoration(
+                  hintText: '[*.yes24.com]\n\u4e00\u884c\u4e00\u4e2a: host:port:user:pass',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  border: OutlineInputBorder(),
+                ),
+              ),
               const SizedBox(height: 10),
-
-              SizedBox(
-                  height: 36,
-                  child: Row(children: [
-                    SizedBox(
-                        width: isCN ? 65 : 85,
-                        child: Text('${localizations.password}：', style: const TextStyle(fontWeight: FontWeight.w300))),
-                    Expanded(
-                        child: TextFormField(
-                      initialValue: externalProxy.password,
-                      onChanged: (val) => externalProxy.password = val,
-                      decoration: const InputDecoration(
-                        contentPadding: EdgeInsets.symmetric(horizontal: 8),
-                        border: OutlineInputBorder(),
-                      ),
-                    ))
-                  ])),
+              Row(children: [
+                const Expanded(child: Text('TLS 指纹转发')),
+                Expanded(
+                    child: SwitchWidget(
+                  value: tlsEnabled,
+                  scale: 0.85,
+                  onChanged: (val) => tlsEnabled = val,
+                ))
+              ]),
+              const SizedBox(height: 8),
+              TextFormField(
+                controller: tlsDefaultController,
+                decoration: const InputDecoration(
+                  labelText: '默认指纹',
+                  hintText: 'chrome110',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextFormField(
+                controller: tlsRulesController,
+                minLines: 3,
+                maxLines: 8,
+                decoration: const InputDecoration(
+                  labelText: 'TLS 指纹域名',
+                  hintText: '[*.yes24.com]\nchrome110\n\n[*.ticketlink.co.kr]\nchrome131_android',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  border: OutlineInputBorder(),
+                ),
+              ),
             ])));
   }
 
-  submit() async {
-    bool setting = true;
-    if (externalProxy.enabled) {
-      try {
-        var socket = await Socket.connect(externalProxy.host, externalProxy.port!, timeout: const Duration(seconds: 1));
-        socket.destroy();
-      } on SocketException catch (_) {
-        setting = false;
-        if (mounted) {
-          await showDialog(
-              context: context,
-              builder: (_) => AlertDialog(
-                    title: Text(localizations.externalProxyConnectFailure),
-                    content: SizedBox(
-                        width: 230,
-                        child: Text(localizations.externalProxyFailureConfirm,
-                            style: const TextStyle(fontSize: 12), maxLines: 3)),
-                    actions: [
-                      TextButton(
-                          onPressed: () {
-                            Navigator.of(context).pop();
-                          },
-                          child: Text(localizations.cancel)),
-                      TextButton(
-                          onPressed: () {
-                            setting = true;
-                            Navigator.of(context).pop();
-                          },
-                          child: Text(localizations.confirm))
-                    ],
-                  ));
-        }
-      }
-    }
-
-    if (setting) {
-      widget.configuration.externalProxy = externalProxy;
-      widget.configuration.flushConfig();
-    }
+  void submit() {
+    externalProxy.proxies = ProxyInfo.parseLines(proxiesController.text);
+    externalProxy.rules = ProxyInfo.parseRules(ruleProxiesController.text);
+    externalProxy.resetSticky();
+    widget.configuration.externalProxy = externalProxy;
+    widget.configuration.tlsImpersonationEnabled = tlsEnabled;
+    widget.configuration.tlsDefaultImpersonate =
+        tlsDefaultController.text.trim().isEmpty ? 'chrome110' : tlsDefaultController.text.trim();
+    widget.configuration.tlsRules = _parseTlsRules(tlsRulesController.text);
+    widget.configuration.flushConfig();
 
     if (!mounted) return;
     Navigator.of(context).pop();
+  }
+
+  List<TlsRule> _parseTlsRules(String text) {
+    final rules = <TlsRule>[];
+    String? hostPattern;
+    for (final rawLine in text.split(RegExp(r'\r?\n'))) {
+      final line = rawLine.trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      if (line.startsWith('[') && line.endsWith(']')) {
+        hostPattern = line.substring(1, line.length - 1).trim();
+        continue;
+      }
+      if (hostPattern != null) {
+        rules.add(TlsRule(hostPattern, line));
+        hostPattern = null;
+      }
+    }
+    return rules;
   }
 }

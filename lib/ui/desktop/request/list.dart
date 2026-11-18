@@ -76,6 +76,13 @@ class DesktopRequestListState extends State<DesktopRequestListWidget> with Autom
     if (widget.list != null) {
       container = widget.list!;
     }
+    _ensureCaptureIndexes();
+  }
+
+  void _ensureCaptureIndexes() {
+    for (var i = 0; i < container.length; i++) {
+      container.elementAt(i).attributes['captureIndex'] ??= i + 1;
+    }
   }
 
   bool get isSelectionMode => selectionController.isSelectionMode;
@@ -241,6 +248,7 @@ class DesktopRequestListState extends State<DesktopRequestListWidget> with Autom
 
   ///添加请求
   void add(Channel channel, HttpRequest request) {
+    request.attributes['captureIndex'] ??= container.length + 1;
     container.add(request);
     domainListKey.currentState?.add(channel, request);
     requestSequenceKey.currentState?.add(request);

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:proxypin/network/bin/configuration.dart';
 import 'package:proxypin/network/bin/listener.dart';
 import 'package:proxypin/network/channel/channel.dart';
 import 'package:proxypin/network/channel/channel_context.dart';
@@ -8,6 +9,7 @@ import 'package:proxypin/network/components/interceptor.dart';
 import 'package:proxypin/network/components/manager/request_rewrite_manager.dart';
 import 'package:proxypin/network/components/manager/rewrite_rule.dart';
 import 'package:proxypin/network/components/request_rewrite.dart';
+import 'package:proxypin/network/components/tls_impersonation.dart';
 import 'package:proxypin/network/channel/host_port.dart';
 import 'package:proxypin/network/http/http.dart';
 import 'package:proxypin/network/http/http_client.dart';
@@ -66,94 +68,103 @@ class HttpProxyChannelHandler extends ChannelHandler<HttpRequest> {
     // log.d("[${channel.id}] close  ${channel.error}");
   }
 
-  /// 转发请求
+  /// ????
   Future<void> forward(ChannelContext channelContext, Channel channel, HttpRequest httpRequest) async {
-    // log.d("[${channel.id}] ${httpRequest.method.name} ${httpRequest.requestUrl}");
-    //获取远程连接
-    Channel? remoteChannel;
-
     if (channel.error != null) {
-      final tryRewriteHandler =
+      final handled =
           await _tryHandleRewriteResponseOnConnectFailure(channelContext, channel, httpRequest, channel.error);
-      if (!tryRewriteHandler) {
+      if (!handled) {
         ProxyHelper.exceptionHandler(channelContext, channel, listener, httpRequest, channel.error);
+      }
+      return;
+    }
+
+    if (httpRequest.method == HttpMethod.connect) {
+      final hostAndPort = httpRequest.hostAndPort ?? getHostAndPort(httpRequest);
+      channelContext.host = hostAndPort;
+      final configuration = await Configuration.instance;
+      if (TlsImpersonation.match(configuration, hostAndPort.host) != null) {
+        await channel.write(channelContext,
+            HttpResponse(HttpStatus.ok.reason('Connection established'), protocolVersion: httpRequest.protocolVersion));
         return;
       }
-    } else {
       try {
-        remoteChannel = await _getRemoteChannel(channelContext, channel, httpRequest);
+        await _getRemoteChannel(channelContext, channel, httpRequest);
       } catch (error, stackTrace) {
-        log.e("[${channel.id}] 连接异常 ${httpRequest.method.name} ${httpRequest.requestUrl}",
+        log.e("[${channel.id}] ???? ${httpRequest.method.name} ${httpRequest.requestUrl}",
             error: error, stackTrace: stackTrace);
-        if (httpRequest.method == HttpMethod.connect) {
-          channel.error = error; //记录异常
-          //https代理新建connect连接请求 返回ok 会继续发起正常请求 可以获取到请求内容
-          await channel.write(
-              channelContext,
-              HttpResponse(HttpStatus.ok.reason('Connection established'),
-                  protocolVersion: httpRequest.protocolVersion));
-          return;
-        } else {
-          final tryRewriteHandler =
-              await _tryHandleRewriteResponseOnConnectFailure(channelContext, channel, httpRequest, channel.error);
-          if (!tryRewriteHandler) {
-            rethrow;
-          }
-        }
+        channel.error = error;
+        await channel.write(channelContext,
+            HttpResponse(HttpStatus.ok.reason('Connection established'), protocolVersion: httpRequest.protocolVersion));
+      }
+      return;
+    }
+
+    httpRequest.hostAndPort ??= channelContext.host ?? getHostAndPort(httpRequest);
+    if (HostFilter.filter(httpRequest.hostAndPort?.host)) {
+      final remoteChannel = await _getRemoteChannel(channelContext, channel, httpRequest);
+      await channelContext.writeForwardedRequest(remoteChannel, httpRequest);
+      return;
+    }
+
+    HttpRequest? request = httpRequest;
+    for (var interceptor in interceptors) {
+      request = await interceptor.onRequest(request!);
+      if (request == null) {
+        listener?.onRequest(channel, httpRequest);
+        channel.close();
+        channelContext.serverChannel?.close();
+        return;
+      }
+    }
+    channelContext.currentRequest = request;
+    listener?.onRequest(channel, request!);
+
+    for (var interceptor in interceptors) {
+      var response = await interceptor.execute(request!);
+      if (response != null) {
+        listener?.onResponse(channelContext, response);
+        channel.writeAndClose(channelContext, response);
+        return;
       }
     }
 
-    //实现抓包代理转发
-    if (httpRequest.method != HttpMethod.connect) {
-      // log.d(
-      //     "[${channel.id}] streamId:${httpRequest.streamId ?? ''} ${httpRequest.protocolVersion}  ${httpRequest.method.name} ${httpRequest.requestUrl}");
-      if (HostFilter.filter(httpRequest.hostAndPort?.host)) {
-        if (remoteChannel != null) await channelContext.writeForwardedRequest(remoteChannel, httpRequest);
-        return;
-      }
-
-      HttpRequest? request = httpRequest;
-
-      //拦截器
-      for (var interceptor in interceptors) {
-        request = await interceptor.onRequest(request!);
-        if (request == null) {
-          listener?.onRequest(channel, httpRequest);
-          channel.close();
-          remoteChannel?.close();
-          return;
-        }
-      }
-      channelContext.currentRequest = request;
-
-      listener?.onRequest(channel, request!);
-
-      for (var interceptor in interceptors) {
-        var response = await interceptor.execute(request!);
-        if (response != null) {
-          listener?.onResponse(channelContext, response);
-          channel.writeAndClose(channelContext, response);
-          return;
-        }
-      }
-
-      //重定向
-      var uri = request!.domainPath;
-      String? redirectUrl = await (RequestRewriteInterceptor.instance).getRedirectRule(uri);
-      if (redirectUrl?.isNotEmpty == true) {
-        await redirect(channelContext, channel, request, redirectUrl!);
-        return;
-      }
-
-      //http1 直接请求  不需要携带域名
-      if ((remoteChannel != null && !remoteChannel.useProxy) &&
-          request.protocolVersion == HttpMessage.http1Version &&
-          request.uri.startsWith(HostAndPort.httpScheme)) {
-        final requestUri = request.requestUri!;
-        request.uri = "${requestUri.path}${requestUri.hasQuery ? '?${requestUri.query}' : ''}";
-      }
-      if (remoteChannel != null) await channelContext.writeForwardedRequest(remoteChannel, request);
+    var uri = request!.domainPath;
+    String? redirectUrl = await (RequestRewriteInterceptor.instance).getRedirectRule(uri);
+    if (redirectUrl?.isNotEmpty == true) {
+      await redirect(channelContext, channel, request, redirectUrl!);
+      return;
     }
+
+    final configuration = await Configuration.instance;
+    final impersonate = TlsImpersonation.match(configuration, request.hostAndPort?.host);
+    if (impersonate != null) {
+      final response = await TlsImpersonation.request(
+          request, channelContext.getAttribute<ProxyInfo>(AttributeKeys.proxyInfo), impersonate);
+      if (response != null) {
+        listener?.onResponse(channelContext, response);
+        await channel.writeAndClose(channelContext, response);
+        return;
+      }
+    }
+
+    late Channel remoteChannel;
+    try {
+      remoteChannel = await _getRemoteChannel(channelContext, channel, request);
+    } catch (error, stackTrace) {
+      log.e("[${channel.id}] ???? ${request.method.name} ${request.requestUrl}", error: error, stackTrace: stackTrace);
+      final handled = await _tryHandleRewriteResponseOnConnectFailure(channelContext, channel, request, error);
+      if (!handled) rethrow;
+      return;
+    }
+
+    if (!remoteChannel.useProxy &&
+        request.protocolVersion == HttpMessage.http1Version &&
+        request.uri.startsWith(HostAndPort.httpScheme)) {
+      final requestUri = request.requestUri!;
+      request.uri = "${requestUri.path}${requestUri.hasQuery ? '?${requestUri.query}' : ''}";
+    }
+    await channelContext.writeForwardedRequest(remoteChannel, request);
   }
 
   Future<bool> _tryHandleRewriteResponseOnConnectFailure(
@@ -209,6 +220,10 @@ class HttpProxyChannelHandler extends ChannelHandler<HttpRequest> {
 
     var hostAndPort = httpRequest.hostAndPort ?? getHostAndPort(httpRequest);
     channelContext.host = hostAndPort;
+    final rootProxyInfo = channelContext.getAttribute<ProxyInfo>(AttributeKeys.proxyInfo);
+    if (rootProxyInfo?.enabled == true && (rootProxyInfo!.proxies.isNotEmpty || rootProxyInfo.rules.isNotEmpty)) {
+      channelContext.putAttribute(AttributeKeys.proxyInfo, rootProxyInfo.pick(host: hostAndPort.host));
+    }
 
     //远程转发
     HostAndPort? remote = channelContext.getAttribute(AttributeKeys.remote);

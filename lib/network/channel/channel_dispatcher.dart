@@ -398,7 +398,6 @@ class ChannelDispatcher extends ChannelHandler<Uint8List> {
     while (_pendingReads.isNotEmpty) {
       await Future.wait(_pendingReads.map((c) => c.future).toList());
     }
-
     // 上游关闭：冲刷被缓冲的 close 定界响应（无 Content-Length / 无 chunked），
     // 使其照常进入响应拦截器链，而不是被 raw relay 绕过（issue #956）。
     if (identical(channel, channelContext.serverChannel) && decoder is CloseDelimitedBodyFinalizer) {
@@ -415,8 +414,8 @@ class ChannelDispatcher extends ChannelHandler<Uint8List> {
       }
     }
 
-    channel.isOpen = false;
     handler.channelInactive(channelContext, channel);
+    await channel.close();
   }
 }
 

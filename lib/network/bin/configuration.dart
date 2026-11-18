@@ -43,6 +43,10 @@ class Configuration {
   //外部代理
   ProxyInfo? externalProxy;
 
+  bool tlsImpersonationEnabled = false;
+  String tlsDefaultImpersonate = 'chrome110';
+  List<TlsRule> tlsRules = [];
+
   //白名单应用
   List<String> appWhitelist = [];
 
@@ -95,6 +99,9 @@ class Configuration {
     if (config['externalProxy'] != null) {
       externalProxy = ProxyInfo.fromJson(config['externalProxy']);
     }
+    tlsImpersonationEnabled = config['tlsImpersonationEnabled'] == true;
+    tlsDefaultImpersonate = config['tlsDefaultImpersonate'] ?? tlsDefaultImpersonate;
+    tlsRules = ((config['tlsRules'] ?? []) as List).map((e) => TlsRule.fromJson(e)).toList();
     appWhitelist = List<String>.from(config['appWhitelist'] ?? []);
     appWhitelistEnabled = config['appWhitelistEnabled'] ?? true;
     appBlacklist = config['appBlacklist'] == null ? null : List<String>.from(config['appBlacklist']);
@@ -119,7 +126,7 @@ class Configuration {
     HostFilter.whitelist.toJson();
     HostFilter.blacklist.toJson();
     var json = jsonEncode(toJson());
-    logger.d('Refresh configuration file $runtimeType ${toJson()}');
+    logger.d('Refresh configuration file $runtimeType');
     file.writeAsString(json);
   }
 
@@ -145,6 +152,9 @@ class Configuration {
       'enableSocks5': enableSocks5,
       'proxyPassDomains': proxyPassDomains,
       'externalProxy': externalProxy?.toJson(),
+      'tlsImpersonationEnabled': tlsImpersonationEnabled,
+      'tlsDefaultImpersonate': tlsDefaultImpersonate,
+      'tlsRules': tlsRules.map((e) => e.toJson()).toList(),
       'appWhitelist': appWhitelist,
       'appWhitelistEnabled': appWhitelistEnabled,
       'appBlacklist': appBlacklist,

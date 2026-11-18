@@ -29,6 +29,7 @@ import 'package:proxypin/network/channel/host_port.dart';
 import 'package:proxypin/network/http/http.dart';
 import 'package:proxypin/network/http/http_client.dart';
 import 'package:proxypin/network/util/cache.dart';
+import 'package:proxypin/network/util/system_proxy.dart';
 import 'package:proxypin/storage/favorites.dart';
 import 'package:proxypin/ui/component/multi_select_controller.dart';
 import 'package:proxypin/ui/component/multi_window.dart';
@@ -177,7 +178,7 @@ class _RequestWidgetState extends State<RequestWidget> {
     var request = widget.request;
     var response = widget.response.get() ?? request.response;
     var operationName = request.graphqlOperationName;
-    String path = widget.displayDomain ? request.domainPath : request.path;
+    String path = widget.displayDomain ? request.requestUrl : request.pathAndQuery;
 
     var time = formatDate(request.requestTime, [HH, ':', nn, ':', ss]);
     String contentType = response?.contentType.name.toUpperCase() ?? '';
@@ -284,6 +285,8 @@ class _RequestWidgetState extends State<RequestWidget> {
       _menuAction(localizations.copyCurl, _RequestMenuAction.copyCurl),
       ContextMenuItem.submenu(label: localizations.copy, submenu: _copySubmenu()),
       ContextMenuItem.separator(),
+      _menuAction(localizations.proxyIgnoreDomain, _RequestMenuAction.proxyIgnoreDomain),
+      ContextMenuItem.separator(),
       _menuAction(localizations.openNewWindow, _RequestMenuAction.openNewWindow),
       ContextMenuItem.separator(),
       ContextMenuItem.submenu(label: localizations.export, submenu: _exportSubmenu()),
@@ -310,6 +313,7 @@ class _RequestWidgetState extends State<RequestWidget> {
       _copyMenuAction(localizations.copyUrl, _RequestCopyMenuAction.copyUrl),
       _copyMenuAction(localizations.copyRawRequest, _RequestCopyMenuAction.rawRequest),
       _copyMenuAction(localizations.copyRequestResponse, _RequestCopyMenuAction.requestResponse),
+      _copyMenuAction('${localizations.copy} ${localizations.responseBody}', _RequestCopyMenuAction.responseBody),
       _copyMenuAction(localizations.copyAsPythonRequests, _RequestCopyMenuAction.pythonRequests),
       _copyMenuAction(localizations.copyAsFetch, _RequestCopyMenuAction.fetch),
     ];
@@ -343,6 +347,9 @@ class _RequestWidgetState extends State<RequestWidget> {
     switch (action) {
       case _RequestMenuAction.copyCurl:
         await _copyText(curlRequest(widget.request));
+        break;
+      case _RequestMenuAction.proxyIgnoreDomain:
+        await _ignoreProxyDomain();
         break;
       case _RequestMenuAction.openNewWindow:
         openDetailInNewWindow();
@@ -406,6 +413,10 @@ class _RequestWidgetState extends State<RequestWidget> {
       case _RequestCopyMenuAction.requestResponse:
         await _copyText(copyRequest(widget.request, widget.response.get()));
         break;
+      case _RequestCopyMenuAction.responseBody:
+        final response = widget.response.get() ?? widget.request.response;
+        await _copyText(response == null ? '' : await response.decodeBodyString());
+        break;
       case _RequestCopyMenuAction.pythonRequests:
         await _copyText(copyAsPythonRequests(widget.request));
         break;
@@ -447,6 +458,29 @@ class _RequestWidgetState extends State<RequestWidget> {
         context: context,
         builder: (context) =>
             ScriptEdit(scriptItem: scriptItem, script: script, url: url, title: widget.request.hostAndPort?.host));
+  }
+
+  Future<void> _ignoreProxyDomain() async {
+    final host = widget.request.hostAndPort?.host;
+    if (host == null || host.isEmpty) {
+      return;
+    }
+
+    final configuration = widget.proxyServer.configuration;
+    final domains = configuration.proxyPassDomains
+        .split(';')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (!domains.any((e) => e.toLowerCase() == host.toLowerCase())) {
+      domains.add(host);
+      configuration.proxyPassDomains = domains.join(';');
+      await SystemProxy.setProxyPassDomains(configuration.proxyPassDomains);
+      await configuration.flushConfig();
+    }
+    if (mounted) {
+      FlutterToastr.show(localizations.addSuccess, context);
+    }
   }
 
   Future<void> _copyText(String text) async {
@@ -616,6 +650,7 @@ class RequestSelectionHandlers {
 
 enum _RequestMenuAction {
   copyCurl,
+  proxyIgnoreDomain,
   openNewWindow,
   repeat,
   customRepeat,
@@ -632,6 +667,6 @@ enum _RequestMenuAction {
   batchCancel,
 }
 
-enum _RequestCopyMenuAction { copyUrl, rawRequest, requestResponse, pythonRequests, fetch }
+enum _RequestCopyMenuAction { copyUrl, rawRequest, requestResponse, responseBody, pythonRequests, fetch }
 
 enum _RequestExportMenuAction { request, requestBody, response, responseBody, har }

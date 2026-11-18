@@ -291,7 +291,7 @@ async function onResponse(context, request, response) {
     if (!enabled) {
       return request;
     }
-    var url = request.domainPath;
+    var url = request.requestUrl;
     for (var item in list) {
       if (item.enabled && item.match(url)) {
         final ctxMap = scriptContext(item);
@@ -332,7 +332,7 @@ async function onResponse(context, request, response) {
     }
 
     var request = response.request!;
-    var url = request.domainPath;
+    var url = request.requestUrl;
     for (var item in list) {
       if (item.enabled && item.match(url)) {
         // 响应阶段:优先复用请求阶段设置好的 scriptContext(含中途修改过的 env),
@@ -412,11 +412,20 @@ class ScriptItem {
 
   // 匹配url，任意一个规则匹配即可
   bool match(String url) {
-    urlRegs ??= urls.map((u) => UrlPattern.toHostRegExp(u)).toList();
+    urlRegs ??= urls.map(_compileUrl).toList();
     for (final reg in urlRegs!) {
-      if (reg!.hasMatch(url)) return true;
+      if (reg != null && reg.hasMatch(url)) return true;
     }
     return false;
+  }
+
+  static RegExp? _compileUrl(String pattern) {
+    try {
+      return UrlPattern.toScriptRegExp(pattern);
+    } catch (e) {
+      logger.e("invalid script url pattern: $pattern", error: e);
+      return null;
+    }
   }
 
   factory ScriptItem.fromJson(Map<dynamic, dynamic> json) {

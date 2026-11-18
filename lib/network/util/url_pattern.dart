@@ -26,4 +26,14 @@ class UrlPattern {
   static RegExp toHostRegExp(String pattern) {
     return RegExp(pattern.replaceAll("*", ".*"));
   }
+
+  /// Script URL matching against the full request URL.
+  /// `*` -> `.*`, every `?` is a literal query marker.
+  /// Always anchored: no trailing `*` means the URL must end there.
+  /// If the pattern itself has no query (`?`), a trailing query on the URL is allowed.
+  static RegExp toScriptRegExp(String pattern) {
+    final escaped = pattern.replaceAll("?", r"\?").replaceAll("*", ".*");
+    final suffix = pattern.contains("?") ? r"$" : r"(?:\?.*)?$";
+    return RegExp("^" + escaped + suffix);
+  }
 }

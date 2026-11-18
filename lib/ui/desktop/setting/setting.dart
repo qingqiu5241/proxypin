@@ -332,8 +332,8 @@ class _ProxyMenuState extends State<_ProxyMenu> {
           child: Switch(
               hoverColor: Colors.transparent,
               value: configuration.enableSystemProxy,
-              onChanged: (val) {
-                widget.proxyServer.setSystemProxyEnable(val);
+              onChanged: (val) async {
+                await widget.proxyServer.setSystemProxyEnable(val);
                 configuration.enableSystemProxy = val;
                 setState(() {
                   changed = true;

@@ -22,6 +22,7 @@ import 'package:proxypin/network/channel/host_port.dart';
 import 'package:proxypin/network/http/parse/body_reader.dart';
 import 'package:proxypin/network/http/constants.dart';
 import 'package:proxypin/network/http/h2/h2_codec.dart';
+import 'package:proxypin/network/http/h2/hpack/hpack.dart';
 import 'package:proxypin/network/http/parse/http_parser.dart';
 import 'package:proxypin/network/util/byte_buf.dart';
 
@@ -291,10 +292,10 @@ abstract class HttpCodec<T extends HttpMessage> implements Codec<T, T>, CloseDel
     message.headers.forEach((key, values) {
       for (var v in values) {
         builder
-          ..add(key.codeUnits)
+          ..add(encodeHttpHeaderField(key))
           ..addByte(HttpConstants.colon)
           ..addByte(HttpConstants.sp)
-          ..add(v.codeUnits)
+          ..add(encodeHttpHeaderField(v))
           ..addByte(HttpConstants.cr)
           ..addByte(HttpConstants.lf);
       }

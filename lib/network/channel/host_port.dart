@@ -17,6 +17,7 @@
 import 'package:proxypin/network/http/http.dart';
 import 'package:proxypin/network/http/http_headers.dart';
 import 'package:proxypin/network/util/idna.dart';
+import 'package:proxypin/network/util/logger.dart';
 
 /// 获取主机和端口
 HostAndPort getHostAndPort(HttpRequest request, {bool? ssl}) {
@@ -159,11 +160,12 @@ class HostAndPort {
   }
 }
 
-/// 代理信息
+/// Proxy configuration.
 class ProxyInfo {
+  static int _proxyIndex = 0;
+
   bool enabled = false;
 
-  //是否展示抓包
   bool capturePacket = true;
   String host = '127.0.0.1';
   int? port;
@@ -171,6 +173,10 @@ class ProxyInfo {
   //authorization
   String? username;
   String? password;
+  bool sticky = false;
+  int? stickyIndex;
+  List<ProxyInfo> proxies = [];
+  List<ProxyRule> rules = [];
 
   ProxyInfo();
 
@@ -181,10 +187,94 @@ class ProxyInfo {
   ProxyInfo.fromJson(Map<String, dynamic> json) {
     enabled = json['enabled'] == true;
     capturePacket = json['capturePacket'] ?? true;
-    host = json['host'];
+    host = json['host'] ?? host;
     port = json['port'];
     username = json['username'];
     password = json['password'];
+    sticky = json['sticky'] == true;
+    stickyIndex = json['stickyIndex'];
+    proxies = ((json['proxies'] ?? []) as List).map((e) => ProxyInfo.fromJson(e)).toList();
+    rules = ((json['rules'] ?? []) as List).map((e) => ProxyRule.fromJson(e)).toList();
+  }
+
+  static ProxyInfo? parseLine(String line) {
+    final text = line.trim();
+    if (text.isEmpty || text.startsWith('#')) return null;
+    final parts = text.split(':');
+    if (parts.length < 2) return null;
+    final port = int.tryParse(parts[1]);
+    if (port == null) return null;
+    final proxy = ProxyInfo.of(parts[0], port);
+    if (parts.length >= 4) {
+      proxy.username = parts[2];
+      proxy.password = parts.sublist(3).join(':');
+    }
+    return proxy;
+  }
+
+  static List<ProxyInfo> parseLines(String text) =>
+      text.split(RegExp(r'\r?\n')).map(parseLine).whereType<ProxyInfo>().toList();
+
+  static List<ProxyRule> parseRules(String text) {
+    final rules = <ProxyRule>[];
+    ProxyRule? rule;
+    for (final rawLine in text.split(RegExp(r'\r?\n'))) {
+      final line = rawLine.trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      if (line.startsWith('[') && line.endsWith(']')) {
+        rule = ProxyRule(line.substring(1, line.length - 1).trim());
+        rules.add(rule);
+        continue;
+      }
+      final proxy = parseLine(line);
+      if (proxy != null) rule?.proxies.add(proxy);
+    }
+    return rules.where((rule) => rule.proxies.isNotEmpty).toList();
+  }
+
+  String formatProxies() => proxies.map((proxy) => proxy.formatLine()).join('\n');
+
+  String formatRules() => rules
+      .map((rule) => '[${rule.hostPattern}]\n${rule.proxies.map((proxy) => proxy.formatLine()).join('\n')}')
+      .join('\n\n');
+
+  String formatLine() => [
+        host,
+        port,
+        if (username?.isNotEmpty == true) username,
+        if (username?.isNotEmpty == true) password ?? ''
+      ].join(':');
+
+  void resetSticky() {
+    stickyIndex = null;
+    for (final rule in rules) {
+      rule.stickyIndex = null;
+    }
+  }
+
+  ProxyInfo? pick({String? host}) {
+    final rule = host == null ? null : _matchRule(host);
+    final picked = rule != null ? rule.pick(sticky: sticky) : _pickFrom(proxies, sticky: sticky);
+    if (picked != null) {
+      logger.d(
+          'external proxy pick host=${host ?? '-'} rule=${rule?.hostPattern ?? 'default'} sticky=$sticky -> ${picked.host}:${picked.port}');
+    }
+    return picked;
+  }
+
+  ProxyRule? _matchRule(String host) {
+    for (final rule in rules) {
+      if (rule.match(host)) return rule;
+    }
+    return null;
+  }
+
+  ProxyInfo? _pickFrom(List<ProxyInfo> source, {required bool sticky}) {
+    final enabledProxies = source.where((proxy) => proxy.enabled).toList();
+    if (enabledProxies.isEmpty) return null;
+    if (!sticky) return enabledProxies[_proxyIndex++ % enabledProxies.length];
+    stickyIndex ??= DateTime.now().microsecondsSinceEpoch % enabledProxies.length;
+    return enabledProxies[stickyIndex! % enabledProxies.length];
   }
 
   Map<String, dynamic> toJson() {
@@ -195,11 +285,69 @@ class ProxyInfo {
       'port': port,
       'username': username,
       'password': password,
+      'sticky': sticky,
+      'stickyIndex': stickyIndex,
+      'proxies': proxies.map((e) => e.toJson()).toList(),
+      'rules': rules.map((e) => e.toJson()).toList(),
     };
   }
 
   @override
   String toString() {
-    return 'ProxyInfo{enabled: $enabled, capturePacket: $capturePacket, host: $host, port: $port, username: $username, password: $password}';
+    return 'ProxyInfo{enabled: $enabled, capturePacket: $capturePacket, host: $host, port: $port, username: $username, password: $password, sticky: $sticky, proxies: ${proxies.length}, rules: ${rules.length}}';
   }
+}
+
+class ProxyRule {
+  static int _ruleIndex = 0;
+
+  String hostPattern;
+  int? stickyIndex;
+  List<ProxyInfo> proxies = [];
+  late RegExp _hostReg;
+
+  ProxyRule(this.hostPattern, {this.stickyIndex, List<ProxyInfo>? proxies}) {
+    this.proxies = proxies ?? [];
+    _hostReg = RegExp('^${RegExp.escape(hostPattern).replaceAll(r'\*', '.*')}\$');
+  }
+
+  ProxyRule.fromJson(Map<String, dynamic> json)
+      : this(json['hostPattern'],
+            stickyIndex: json['stickyIndex'],
+            proxies: ((json['proxies'] ?? []) as List).map((e) => ProxyInfo.fromJson(e)).toList());
+
+  bool match(String host) => _hostReg.hasMatch(host);
+
+  ProxyInfo pick({required bool sticky}) {
+    final enabledProxies = proxies.where((proxy) => proxy.enabled).toList();
+    if (enabledProxies.isEmpty) return proxies.first;
+    if (!sticky) return enabledProxies[_ruleIndex++ % enabledProxies.length];
+    stickyIndex ??= DateTime.now().microsecondsSinceEpoch % enabledProxies.length;
+    return enabledProxies[stickyIndex! % enabledProxies.length];
+  }
+
+  Map<String, dynamic> toJson() => {
+        'hostPattern': hostPattern,
+        'stickyIndex': stickyIndex,
+        'proxies': proxies.map((e) => e.toJson()).toList(),
+      };
+}
+
+class TlsRule {
+  String hostPattern;
+  String impersonate;
+  late RegExp _hostReg;
+
+  TlsRule(this.hostPattern, this.impersonate) {
+    _hostReg = RegExp('^${RegExp.escape(hostPattern).replaceAll(r'\*', '.*')}\$');
+  }
+
+  TlsRule.fromJson(Map<String, dynamic> json) : this(json['hostPattern'], json['impersonate'] ?? 'chrome110');
+
+  bool match(String host) => _hostReg.hasMatch(host);
+
+  Map<String, dynamic> toJson() => {
+        'hostPattern': hostPattern,
+        'impersonate': impersonate,
+      };
 }
