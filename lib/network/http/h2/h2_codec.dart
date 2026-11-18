@@ -658,8 +658,8 @@ class Http2ResponseDecoder extends Http2Codec<HttpResponse> {
       final lower = key.toLowerCase();
       if (forbidden.contains(lower)) return;
       for (var value in values) {
-        headers
-            .add(Header(latin1.encode(lower), Http2RequestDecoder._sanitizeHeaderValue(latin1.encode(value))));
+        // 与请求头相同：不直接 latin1.encode，避免非 latin1 / CR/LF 拆掉整条 HTTP/2 连接。
+        headers.add(Header(encodeHttpHeaderField(lower), encodeHttpHeaderField(value)));
       }
     });
     return headers;
