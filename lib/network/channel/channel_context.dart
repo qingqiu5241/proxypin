@@ -9,11 +9,21 @@ import 'package:proxypin/network/http/h2/setting.dart';
 import 'package:proxypin/network/http/h2/request_queue.dart';
 import 'package:proxypin/network/http/http.dart';
 import 'package:proxypin/network/util/attribute_keys.dart';
+import 'package:proxypin/network/util/logger.dart';
 import 'package:proxypin/network/util/process_info.dart';
 import 'package:proxypin/utils/lang.dart';
 
 import '../bin/listener.dart';
 import 'network.dart';
+
+Uint8List http2WindowIncrement(int increment) {
+  final bytes = Uint8List(4);
+  bytes[0] = (increment >> 24) & 0x7f;
+  bytes[1] = (increment >> 16) & 0xff;
+  bytes[2] = (increment >> 8) & 0xff;
+  bytes[3] = increment & 0xff;
+  return bytes;
+}
 
 ///
 class ChannelContext {
@@ -54,6 +64,9 @@ class ChannelContext {
   HttpRequest? _pendingTranslatedRequest;
   Completer<void>? _translatedResponseDone;
   bool _translationPrefaceSent = false;
+  bool _localH2PrefacePending = false;
+  bool _localUpstreamSettingsAckPending = false;
+  Future<void>? _localH2PrefaceWrite;
 
   /// 翻译模式下客户端原始 h2 帧的剥离器：只把 DATA 载荷透传给 h1 上游。
   final h2ToH1FrameStripper = H2ToH1FrameStripper();
@@ -72,16 +85,152 @@ class ChannelContext {
     _translationPrefaceSent = true;
     _http2SettingsAckPending = true; // 客户端回的 SETTINGS ACK 由解码侧消费，不转发给 h1 上游
 
-    // SETTINGS_INITIAL_WINDOW_SIZE = 1GB
+    // SETTINGS_INITIAL_WINDOW_SIZE = 1GB。这只影响新流窗口，不占连接窗口。
     var payload = Uint8List(6);
     payload[0] = 0; payload[1] = 4; // identifier 4
     payload[2] = 0x3F; payload[3] = 0xFF; payload[4] = 0xFF; payload[5] = 0xFF;
     await clientChannel!.writeBytes(FrameHeader(payload.length, FrameType.settings, 0, 0).encode()..addAll(payload));
 
-    // 连接级 WINDOW_UPDATE += 1GB
-    var increment = Uint8List(4);
-    increment[0] = 0x3F; increment[1] = 0xFF; increment[2] = 0xFF; increment[3] = 0xFF;
-    await clientChannel!.writeBytes(FrameHeader(4, FrameType.windowUpdate, 0, 0).encode()..addAll(increment));
+    // 连接级 WINDOW_UPDATE。已经转发过上游大窗口时不能再加到 2^31-1 以上。
+    final allowed = reserveClientHttp2Window(0x3fffffff);
+    if (allowed > 0) {
+      await clientChannel!.writeBytes(
+          FrameHeader(4, FrameType.windowUpdate, 0, 0).encode()..addAll(http2WindowIncrement(allowed)));
+    }
+  }
+
+  /// 上游 HTTP/2 发了 GOAWAY。不把这条连接的 lastStreamId 转给浏览器。
+  /// 清掉上游映射，让下一次请求新建连接；高于 lastStreamId 的 stream 用
+  /// REFUSED_STREAM 复位，浏览器会马上重试，而不是干等超时。
+  void retireUpstream({int? lastStreamId}) {
+    final server = serverChannel;
+    final client = clientChannel;
+    if (server != null) putAttribute(server.id, null);
+    if (client != null) putAttribute(client.id, null);
+    serverChannel = null;
+    _localH2PrefacePending = true;
+    final rst = _rstStreamsAbove(lastStreamId);
+    logger.i('[${client?.id}] retire upstream lastStreamId=$lastStreamId rst=$rst');
+    grantClientHttp2Window();
+    // 不立刻 close：<= lastStreamId 的响应可能还在这条 socket 上。
+    // 对端随后关闭时 channelInactive 只摘掉映射，不关浏览器连接。
+  }
+
+  /// 上游 socket 已关闭。已经 retire 或换成新连接时什么都不做，
+  /// 否则会把换上游之后的 /fo/ 一并 RST 掉。
+  void detachUpstream(Channel server) {
+    if (!identical(serverChannel, server)) return;
+    putAttribute(server.id, null);
+    if (clientChannel != null) putAttribute(clientChannel!.id, null);
+    serverChannel = null;
+    _localH2PrefacePending = true;
+    final rst = _rstStreamsAbove(null);
+    logger.i('[${clientChannel?.id}] detach upstream ${server.id} rst=$rst');
+    grantClientHttp2Window();
+  }
+
+  List<int> _rstStreamsAbove(int? lastStreamId) {
+    final client = clientChannel;
+    final rst = <int>[];
+    if (client == null || !client.isOpen) return rst;
+    final refused = <int>[0, 0, 0, 7];
+    for (final streamId in _streams.keys.toList()) {
+      if (lastStreamId != null && streamId <= lastStreamId) continue;
+      client.writeBytes(FrameHeader(4, FrameType.rstStream, 0, streamId).encode()..addAll(refused));
+      http2Requests.cancel(streamId);
+      removeStream(streamId);
+      rst.add(streamId);
+    }
+    return rst;
+  }
+
+  bool _clientWindowGranted = false;
+
+  /// Chrome 的连接发送窗口。初始 65535，只被我们写给浏览器的 stream 0
+  /// WINDOW_UPDATE 增加，被浏览器发出的 DATA 减少。超过 2^31-1 时 Chrome
+  /// 会回 GOAWAY PROTOCOL_ERROR，页面表现为 ERR_HTTP2_PROTOCOL_ERROR。
+  static const int http2MaxWindowSize = 0x7fffffff;
+  int _clientSendWindow = 65535;
+
+  int reserveClientHttp2Window(int increment) {
+    if (increment <= 0) return 0;
+    final room = http2MaxWindowSize - _clientSendWindow;
+    if (room <= 0) return 0;
+    final allowed = increment > room ? room : increment;
+    _clientSendWindow += allowed;
+    return allowed;
+  }
+
+  void noteClientHttp2Data(int length) {
+    if (length <= 0) return;
+    _clientSendWindow -= length;
+  }
+
+  /// 连接前言之后才能发。SETTINGS_INITIAL_WINDOW_SIZE 会和随后转发的上游
+  /// SETTINGS 对冲，把流窗口打成负数。这里只加连接级发送窗口，并且不超过
+  /// 浏览器已经持有的窗口上限。
+  Future<void> grantClientHttp2Window() async {
+    final client = clientChannel;
+    if (_clientWindowGranted || client == null || !client.isOpen) return;
+    _clientWindowGranted = true;
+    final allowed = reserveClientHttp2Window(0x00ffffff);
+    if (allowed == 0) {
+      logger.i('[${client.id}] skip client h2 window, session window full');
+      return;
+    }
+    logger.i('[${client.id}] grant client h2 window $allowed');
+    await client.writeBytes(FrameHeader(4, FrameType.windowUpdate, 0, 0).encode()..addAll(http2WindowIncrement(allowed)));
+  }
+
+  void ackClientHttp2Window(int streamId, int length) {
+    if (length <= 0) return;
+    final client = clientChannel;
+    if (client == null || !client.isOpen) return;
+    final connection = reserveClientHttp2Window(length);
+    if (connection > 0) {
+      client.writeBytes(
+          FrameHeader(4, FrameType.windowUpdate, 0, 0).encode()..addAll(http2WindowIncrement(connection)));
+    }
+    if (streamId > 0) {
+      client.writeBytes(FrameHeader(4, FrameType.windowUpdate, 0, streamId).encode()..addAll(http2WindowIncrement(length)));
+    }
+  }
+
+  Future<void> sendLocalH2Preface(Channel remote) {
+    final pending = _localH2PrefaceWrite;
+    if (pending != null) return pending;
+    if (!_localH2PrefacePending) return Future.value();
+    _localH2PrefacePending = false;
+    final write = _writeLocalH2Preface(remote);
+    _localH2PrefaceWrite = write.whenComplete(() => _localH2PrefaceWrite = null);
+    return _localH2PrefaceWrite!;
+  }
+
+  /// 换上游后浏览器不会再发连接前言。补一份客户端前言，否则新连接不是 HTTP/2。
+  Future<void> _writeLocalH2Preface(Channel remote) async {
+    final protocol = remote.selectedProtocol;
+    if (protocol != 'h2' && protocol != 'h2-14') return;
+    logger.i('[${clientChannel?.id}] local h2 preface to ${remote.id}');
+    _localUpstreamSettingsAckPending = true;
+    const preface = 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n';
+    await remote.writeBytes(preface.codeUnits);
+    final settings = Uint8List(6 * 3);
+    var offset = 0;
+    void put(int id, int value) {
+      settings[offset] = id >> 8;
+      settings[offset + 1] = id & 0xff;
+      settings[offset + 2] = (value >> 24) & 0xff;
+      settings[offset + 3] = (value >> 16) & 0xff;
+      settings[offset + 4] = (value >> 8) & 0xff;
+      settings[offset + 5] = value & 0xff;
+      offset += 6;
+    }
+    put(1, 65536);
+    put(4, 1048896);
+    put(6, 262144);
+    await remote.writeBytes(FrameHeader(settings.length, FrameType.settings, 0, 0).encode()..addAll(settings));
+    final increment = Uint8List.fromList([0x3F, 0xFF, 0xFF, 0xFF]);
+    await remote.writeBytes(FrameHeader(4, FrameType.windowUpdate, 0, 0).encode()..addAll(increment));
   }
 
   Future<void> beginTranslatedRequest(HttpRequest request) async {
@@ -118,9 +267,43 @@ class ChannelContext {
     await clientChannel!.writeBytes(FrameHeader(0, FrameType.settings, 0, 0).encode());
   }
 
+  /// TLS 伪装没有上游连接。浏览器的 HTTP/2 控制帧必须在本地应答，
+  /// 否则 SETTINGS 得不到 ACK，Chrome 会拆掉挑战连接。
+  Future<void> answerLocalHttp2(List<int> bytes) async {
+    final client = clientChannel;
+    if (client == null) return;
+    await sendInitialHttp2Settings();
+    const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    var offset = 0;
+    if (bytes.length >= preface.length && String.fromCharCodes(bytes.take(preface.length)) == preface) {
+      offset = preface.length;
+    }
+    while (offset + 9 <= bytes.length) {
+      final length = (bytes[offset] << 16) | (bytes[offset + 1] << 8) | bytes[offset + 2];
+      final type = bytes[offset + 3];
+      final flags = bytes[offset + 4];
+      final end = offset + 9 + length;
+      if (end > bytes.length) break;
+      if (type == FrameType.settings.index && (flags & 0x01) == 0) {
+        await client.writeBytes(FrameHeader(0, FrameType.settings, 0x01, 0).encode());
+      } else if (type == FrameType.ping.index && (flags & 0x01) == 0 && length == 8) {
+        final header = FrameHeader(8, FrameType.ping, 0x01, 0);
+        await client.writeBytes([...header.encode(), ...bytes.sublist(offset + 9, end)]);
+      }
+      offset = end;
+    }
+  }
+
   bool consumeInitialHttp2SettingsAck() {
     if (!_http2SettingsAckPending) return false;
     _http2SettingsAckPending = false;
+    return true;
+  }
+
+  /// 换上游时前言是代理发的。服务端的 SETTINGS ACK 不属于浏览器，转过去会协议错误。
+  bool consumeLocalUpstreamSettingsAck() {
+    if (!_localUpstreamSettingsAckPending) return false;
+    _localUpstreamSettingsAckPending = false;
     return true;
   }
 

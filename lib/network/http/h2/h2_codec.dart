@@ -189,6 +189,10 @@ abstract class Http2Codec<T extends HttpMessage> implements Codec<T, T> {
 
         break;
       case FrameType.data:
+        // 浏览器发出的 DATA 消耗它自己的连接发送窗口。先记账，后面的 ACK 才能按剩余额度补。
+        if (this is Http2RequestDecoder) {
+          channelContext.noteClientHttp2Data(frameHeader.length);
+        }
         //处理DATA帧
         var message = getMessage(channelContext, frameHeader);
         // 已取消流的迟到 DATA 不能使整个复用连接崩溃。
@@ -214,6 +218,9 @@ abstract class Http2Codec<T extends HttpMessage> implements Codec<T, T> {
         }
 
         _handleDataFrame(channelContext, frameHeader, message, ByteBuf(framePayload));
+        if (this is Http2RequestDecoder) {
+          channelContext.ackClientHttp2Window(frameHeader.streamIdentifier, frameHeader.length);
+        }
         result.isDone = frameHeader.hasEndStreamFlag;
         if (frameHeader.hasEndStreamFlag) {
           _largeBodyStreamIds.remove(frameHeader.streamIdentifier);
@@ -226,6 +233,13 @@ abstract class Http2Codec<T extends HttpMessage> implements Codec<T, T> {
             frameHeader.length == 0 &&
             channelContext.consumeInitialHttp2SettingsAck()) {
           // 仅消费代理自己发出的初始SETTINGS的确认，不转交给尚未发送该帧的上游。
+          return result;
+        }
+        if (this is Http2ResponseDecoder &&
+            frameHeader.hasAckFlag &&
+            frameHeader.streamIdentifier == 0 &&
+            frameHeader.length == 0 &&
+            channelContext.consumeLocalUpstreamSettingsAck()) {
           return result;
         }
         SettingHandler.handleSettingsFrame(channelContext, frameHeader, ByteBuf(framePayload));
@@ -248,6 +262,29 @@ abstract class Http2Codec<T extends HttpMessage> implements Codec<T, T> {
         var debugData = viewOrSublist(framePayload, 8, frameHeader.length - 8);
         logger.i(
             "[${channelContext.clientChannel?.id}] ${this is Http2RequestDecoder ? 'request' : 'response'} h2 goaway streamId: ${frameHeader.streamIdentifier} lastStreamId: $lastStreamId errorCode: $errorCode debugData: ${String.fromCharCodes(debugData)}");
+        // 上游 GOAWAY 的 lastStreamId 属于上游那条连接。转给浏览器会让 Chrome
+        // 取消后续 stream。Cloudflare 挑战经常在第一次 /fo/ 之后就 GOAWAY，
+        // 第二次带 cf-chl-out 的 /fo/ 因此被取消，Turnstile 报 300010。
+        // 浏览器连接保持，下一次请求换一条上游。
+        if (this is Http2ResponseDecoder) {
+          channelContext.retireUpstream(lastStreamId: errorCode == 0 ? lastStreamId : -1);
+          return result;
+        }
+        result.forward = List.from(frameHeader.encode())..addAll(framePayload);
+        return result;
+      case FrameType.windowUpdate:
+        if (this is Http2ResponseDecoder && frameHeader.streamIdentifier == 0 && framePayload.length >= 4) {
+          final increment = ((framePayload[0] & 0x7f) << 24) |
+              (framePayload[1] << 16) |
+              (framePayload[2] << 8) |
+              framePayload[3];
+          final allowed = channelContext.reserveClientHttp2Window(increment);
+          if (allowed == 0) return result;
+          if (allowed != increment) {
+            result.forward = List.from(frameHeader.encode())..addAll(http2WindowIncrement(allowed));
+            return result;
+          }
+        }
         result.forward = List.from(frameHeader.encode())..addAll(framePayload);
         return result;
       default:

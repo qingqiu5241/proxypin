@@ -143,7 +143,7 @@ class HttpProxyChannelHandler extends ChannelHandler<HttpRequest> {
           request, channelContext.getAttribute<ProxyInfo>(AttributeKeys.proxyInfo), impersonate);
       if (response != null) {
         listener?.onResponse(channelContext, response);
-        await channel.writeAndClose(channelContext, response);
+        await _writeImpersonated(channelContext, channel, request, response);
         return;
       }
     }
@@ -163,6 +163,10 @@ class HttpProxyChannelHandler extends ChannelHandler<HttpRequest> {
         request.uri.startsWith(HostAndPort.httpScheme)) {
       final requestUri = request.requestUri!;
       request.uri = "${requestUri.path}${requestUri.hasQuery ? '?${requestUri.query}' : ''}";
+    }
+    if (request.requestUrl.contains('/fo/')) {
+      logger.i(
+          '[${channel.id}] forward ${request.method.name} ${request.hostAndPort?.host} stream=${request.streamId} body=${request.body?.length}');
     }
     await channelContext.writeForwardedRequest(remoteChannel, request);
   }
@@ -207,6 +211,15 @@ class HttpProxyChannelHandler extends ChannelHandler<HttpRequest> {
     var redirectChannel = await HttpClients.connect(redirectUri, proxyHandler, channelContext);
     channelContext.serverChannel = redirectChannel;
     await redirectChannel.write(channelContext, httpRequest);
+  }
+
+  /// HTTP/2 多路复用不能在一次响应后关掉整条连接。
+  Future<void> _writeImpersonated(
+      ChannelContext channelContext, Channel channel, HttpRequest request, HttpResponse response) {
+    if (request.protocolVersion == 'HTTP/2') {
+      return channel.write(channelContext, response);
+    }
+    return channel.writeAndClose(channelContext, response);
   }
 
   /// 获取远程连接
@@ -276,6 +289,7 @@ class HttpProxyChannelHandler extends ChannelHandler<HttpRequest> {
           ? null
           : (clientProtocol == 'h2' || clientProtocol == 'h2-14' ? ['h2', 'http/1.1'] : [clientProtocol]);
       await proxyChannel.secureSocket(channelContext, host: hostAndPort.host, supportedProtocols: supportedProtocols);
+      await channelContext.sendLocalH2Preface(proxyChannel);
     }
 
     //https代理新建连接请求
@@ -368,13 +382,13 @@ class HttpResponseProxyHandler extends ChannelHandler<HttpResponse> {
   void channelInactive(ChannelContext channelContext, Channel channel) {
     // 上游关闭：释放协议转换屏障（如 SSE 长流结束、connection: close）
     channelContext.completeTranslatedResponse();
-    if (channelContext.isHttp2Translation || channelContext.wasHttp2Translation) {
-      // h2 -> h1 转换：上游 h1 连接关闭（connection: close 很常见）不影响仍健康的
-      // h2 客户端连接。清理上游连接与通道映射，下一个 stream 会重建连接。
-      if (identical(channelContext.serverChannel, channel)) {
-        channelContext.putAttribute(channelContext.clientChannel!.id, null);
-        channelContext.putAttribute(channel.id, null);
-        channelContext.serverChannel = null;
+    final clientH2 = clientChannel.selectedProtocol == 'h2' || clientChannel.selectedProtocol == 'h2-14';
+    if (channelContext.isHttp2Translation || channelContext.wasHttp2Translation || clientH2) {
+      // 上游关闭不带走浏览器的 HTTP/2 连接。Cloudflare 挑战连接经常在几个
+      // stream 后主动断开；关掉客户端会让后续 /fo/ 被取消。
+      if (!identical(channel, clientChannel)) {
+        logger.i('[${clientChannel.id}] upstream closed, keep client h2');
+        channelContext.detachUpstream(channel);
       }
       return;
     }

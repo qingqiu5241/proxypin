@@ -142,6 +142,8 @@ class ChannelDispatcher extends ChannelHandler<Uint8List> {
         } else if (channelContext.isHttp2PriorKnowledge && identical(channel, channelContext.clientChannel)) {
           channelContext.bufferHttp2Frames(decodeResult.forward!);
           await channelContext.sendInitialHttp2Settings();
+        } else if (identical(channel, channelContext.clientChannel) && channel.selectedProtocol == 'h2') {
+          await channelContext.answerLocalHttp2(decodeResult.forward!);
         } else {
           logger.d("[$channel] forward remoteChannel is null");
         }
