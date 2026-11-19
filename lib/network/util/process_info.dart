@@ -37,6 +37,7 @@ void main() async {
 ///@author wanghongen
 class ProcessInfoUtils {
   static final processInfoCache = ExpiringCache<String, ProcessInfo>(const Duration(minutes: 5));
+  static final _processMissCache = ExpiringCache<String, bool>(const Duration(seconds: 30));
 
   // (host:port) -> pid short cache. Keeps the FFI / Process.run lookup off
   // the request hot path for the typical HTTP keep-alive case where many
@@ -77,12 +78,15 @@ class ProcessInfoUtils {
       }
 
       String cacheKey = "$cacheKeyPre:$pid";
+      if (_processMissCache.get(cacheKey) == true) return null;
       var processInfo = processInfoCache.get(cacheKey);
       if (processInfo != null) return processInfo;
 
       processInfo = await getProcess(pid);
       if (processInfo != null) {
         processInfoCache.set(cacheKey, processInfo);
+      } else {
+        _processMissCache.set(cacheKey, true);
       }
       return processInfo;
     } catch (e) {
@@ -123,10 +127,17 @@ class ProcessInfoUtils {
     if (Platform.isWindows) {
       // 获取应用路径
       var result = await Process.run('cmd', ['/c', 'wmic process where processid=$pid get ExecutablePath']);
-      var output = result.stdout.toString();
-      var path = output.split('\n')[1].trim();
+      var lines = result.stdout
+          .toString()
+          .split(RegExp(r'\r?\n'))
+          .map((line) => line.trim())
+          .where((line) => line.isNotEmpty)
+          .toList();
+      // wmic 经常只回表头。直接取 [1] 会在每个请求上抛 RangeError，而 prepareRequest 会等待这次查询。
+      if (lines.length < 2 || !lines[1].contains('\\')) return null;
+      var path = lines[1];
       String name = path.substring(path.lastIndexOf('\\') + 1);
-      return ProcessInfo(name, name.split(".")[0], path, os: Platform.operatingSystem);
+      return ProcessInfo(name, name.split(".").first, path, os: Platform.operatingSystem);
     }
 
     if (Platform.isMacOS) {
