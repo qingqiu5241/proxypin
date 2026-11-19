@@ -22,4 +22,14 @@ void main() {
 
     expect(addresses.map((address) => address.address), ['2606:4700::6812:1192']);
   });
+
+  test('cloudflare IPv6-only hosts can be pinned to a reachable edge', () {
+    expect(RealDns.isCloudflareHost('brunhild.challenges.cloudflare.com'), isTrue);
+    expect(RealDns.isCloudflareHost('kktix.com'), isFalse);
+    expect(RealDns.isCloudflareChallengeHost('brunhild.challenges.cloudflare.com'), isTrue);
+    expect(RealDns.isCloudflareChallengeHost('challenges.cloudflare.com'), isTrue);
+    expect(RealDns.isCloudflareChallengeHost('kktix.com'), isFalse);
+    expect(RealDns.isCloudflareIpv6(InternetAddress('2606:4700::6812:1092')), isTrue);
+    expect(RealDns.isCloudflareIpv6(InternetAddress('2600:140b:1a00:14::17dc:5484')), isFalse);
+  });
 }

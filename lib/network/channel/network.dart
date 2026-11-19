@@ -172,7 +172,8 @@ class Server extends Network {
       return;
     }
 
-    //黑名单 或 没开启https 直接转发
+    //黑名单或没开启 https 直接转发。
+    // Cloudflare 挑战域名继续解密，上游由 TLS 伪装发出，不能在这里透传。
     if ((HostFilter.filter(hostAndPort?.host)) || (hostAndPort?.isSsl() == true && configuration.enableSsl == false)) {
       var remoteChannel = channelContext.serverChannel ??
           await channelContext.connectServerChannel(hostAndPort!, RelayHandler(channel));
@@ -345,7 +346,7 @@ class Client extends Network {
     try {
       final ipv6 = await RealDns.ipv6OnlyBypass(host);
       if (ipv6 != null) {
-        logger.i('fake-ip cannot reach IPv6-only $host, connecting ${ipv6.address}');
+        logger.i('fake-ip cannot reach $host, connecting ${ipv6.address}');
         return ipv6.address;
       }
     } catch (e) {
@@ -357,8 +358,13 @@ class Client extends Network {
   /// ssl连接
   Future<Channel> secureConnect(HostAndPort hostAndPort, ChannelContext channelContext) async {
     SecurityContext? context = await ClientCertManager.securityContextForHost(hostAndPort.host);
-    return SecureSocket.connect(await _connectHost(_stripIPv6Brackets(hostAndPort.host)), hostAndPort.port,
-        context: context, timeout: const Duration(seconds: 15), onBadCertificate: (certificate) => true).then((socket) {
+    final original = _stripIPv6Brackets(hostAndPort.host);
+    final connectHost = await _connectHost(original);
+    final socket = await Socket.connect(connectHost, hostAndPort.port, timeout: const Duration(seconds: 15));
+    // connectHost 可能是替代 IP。SNI 必须仍是原域名，否则 Cloudflare 不认这台主机。
+    return SecureSocket.secure(socket,
+            host: original, context: context, onBadCertificate: (certificate) => true)
+        .then((socket) {
       var channel = Channel(socket);
       channelContext.serverChannel = channel;
       return listen(channel, channelContext);
