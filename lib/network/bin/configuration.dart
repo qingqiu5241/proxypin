@@ -61,6 +61,12 @@ class Configuration {
 
   bool enabledHttp2 = false; // 是否启用http2
 
+  /// 强制 HTTP/1.1 的域名模式列表（如 *.jetstar.com）。
+  /// 上游对 h2 一律 RST_STREAM(INTERNAL_ERROR) 的站点（Jetstar/Akamai 对部分
+  /// 网络出口如此），h1 正常。命中时客户端 MITM 与上游 ALPN 都只提供 http/1.1，
+  /// 端到端 h1，浏览器不再报 ERR_HTTP2_PROTOCOL_ERROR。
+  List<String> h1OnlyHosts = [];
+
   //历史记录缓存时间
   int historyCacheTime = 0;
 
@@ -93,6 +99,7 @@ class Configuration {
     enableSystemProxy = config['enableSystemProxy'] ?? (config['enableDesktop'] ?? true);
     enableSocks5 = config['enableSocks5'] ?? true;
     enabledHttp2 = config['enabledHttp2'] ?? false;
+    h1OnlyHosts = List<String>.from(config['h1OnlyHosts'] ?? []);
 
     proxyPassDomains = config['proxyPassDomains'] ?? SystemProxy.proxyPassDomains;
     historyCacheTime = config['historyCacheTime'] ?? 0;
@@ -160,6 +167,7 @@ class Configuration {
       'appBlacklist': appBlacklist,
       'historyCacheTime': historyCacheTime,
       'enabledHttp2': enabledHttp2,
+      'h1OnlyHosts': h1OnlyHosts,
       'whitelist': HostFilter.whitelist.toJson(),
       'blacklist': HostFilter.blacklist.toJson(),
     };

@@ -19,8 +19,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:proxypin/network/bin/configuration.dart';
 import 'package:proxypin/network/channel/channel_context.dart';
 import 'package:proxypin/network/channel/host_port.dart';
+import 'package:proxypin/network/components/h1_only.dart';
 import 'package:proxypin/network/http/h2/h2_codec.dart';
 import 'package:proxypin/network/http/http.dart';
 import 'package:proxypin/network/http/http_headers.dart';
@@ -71,8 +73,13 @@ class HttpClients {
     }
 
     if (hostAndPort.isSsl()) {
-      await channel.startSecureSocket(channelContext,
-          host: hostAndPort.host, supportedProtocols: request.protocolVersion == "HTTP/2" ? ["h2", "http/1.1"] : null);
+      var alpnProtocols = request.protocolVersion == "HTTP/2" ? ["h2", "http/1.1"] : null;
+      // h1Only 域名上游强制 h1
+      final configuration = await Configuration.instance;
+      if (H1Only.match(configuration, hostAndPort.host)) {
+        alpnProtocols = ['http/1.1'];
+      }
+      await channel.startSecureSocket(channelContext, host: hostAndPort.host, supportedProtocols: alpnProtocols);
       if (channelContext.serverChannel?.selectedProtocol == "h2") {
         await Http2ClientHandler(handler).listen(channel, channelContext);
       } else {

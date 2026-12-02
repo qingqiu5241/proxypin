@@ -5,6 +5,7 @@ import 'package:proxypin/network/bin/listener.dart';
 import 'package:proxypin/network/channel/channel.dart';
 import 'package:proxypin/network/channel/channel_context.dart';
 import 'package:proxypin/network/components/host_filter.dart';
+import 'package:proxypin/network/components/h1_only.dart';
 import 'package:proxypin/network/components/interceptor.dart';
 import 'package:proxypin/network/components/manager/request_rewrite_manager.dart';
 import 'package:proxypin/network/components/manager/rewrite_rule.dart';
@@ -262,8 +263,14 @@ class HttpProxyChannelHandler extends ChannelHandler<HttpRequest> {
           await HttpClients.connectRequest(channelContext, hostAndPort, proxyChannel, proxyInfo: proxyInfo);
           // h2 客户端也带上 http/1.1 兜底：h1-only 上游能显式选择，
           // 避免严苛 ALPN 配置的服务器直接 handshake 失败（差异由转换层桥接）
+          var alpnProtocols = httpRequest.protocolVersion == "HTTP/2" ? ["h2", "http/1.1"] : null;
+          // h1Only 域名上游也强制 h1：上游对 h2 一律 RST_STREAM(INTERNAL_ERROR) 的站点
+          final h1Configuration = await Configuration.instance;
+          if (H1Only.match(h1Configuration, hostAndPort.host)) {
+            alpnProtocols = ['http/1.1'];
+          }
           await proxyChannel.secureSocket(channelContext,
-              host: hostAndPort.host, supportedProtocols: httpRequest.protocolVersion == "HTTP/2" ? ["h2", "http/1.1"] : null);
+              host: hostAndPort.host, supportedProtocols: alpnProtocols);
         }
       }
 
@@ -285,9 +292,13 @@ class HttpProxyChannelHandler extends ChannelHandler<HttpRequest> {
     if (clientChannel.isSsl) {
       final clientProtocol = channelContext.clientChannel?.selectedProtocol;
       // h2 客户端带上 http/1.1 兜底，让 h1-only 上游显式选择而不是沉默
-      final supportedProtocols = clientProtocol == null
+      var supportedProtocols = clientProtocol == null
           ? null
           : (clientProtocol == 'h2' || clientProtocol == 'h2-14' ? ['h2', 'http/1.1'] : [clientProtocol]);
+      // h1Only 域名上游强制 h1（上游对 h2 一律 RST_STREAM 的站点）
+      if (H1Only.match(await Configuration.instance, hostAndPort.host)) {
+        supportedProtocols = ['http/1.1'];
+      }
       await proxyChannel.secureSocket(channelContext, host: hostAndPort.host, supportedProtocols: supportedProtocols);
       await channelContext.sendLocalH2Preface(proxyChannel);
     }

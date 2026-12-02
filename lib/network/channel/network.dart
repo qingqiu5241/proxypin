@@ -24,6 +24,7 @@ import 'package:proxypin/network/channel/channel.dart';
 import 'package:proxypin/network/channel/channel_context.dart';
 import 'package:proxypin/network/channel/channel_dispatcher.dart';
 import 'package:proxypin/network/components/host_filter.dart';
+import 'package:proxypin/network/components/h1_only.dart';
 import 'package:proxypin/network/components/manager/client_cert_manager.dart';
 import 'package:proxypin/network/handle/relay_handle.dart';
 import 'package:proxypin/network/mqtt/protocol_sniffer.dart';
@@ -242,6 +243,9 @@ class Server extends Network {
         if (supportProtocols?.contains('h2') == true && supportProtocols?.contains('http/1.1') == false) {
           supportProtocols = [...supportProtocols!, 'http/1.1'];
         }
+        if (H1Only.match(configuration, serviceName)) {
+          supportProtocols = ['http/1.1'];
+        }
         if (supportProtocols?.isEmpty == true) supportProtocols = null;
         await remoteChannel.startSecureSocket(channelContext, host: serviceName, supportedProtocols: supportProtocols);
       }
@@ -252,7 +256,12 @@ class Server extends Network {
 
       final offeredProtocols = TLS.supportProtocols(data);
       List<String>? supportedProtocols;
-      if (selectedProtocol != null) {
+      if (H1Only.match(configuration, serviceName)) {
+        // 该域名强制 h1：客户端 MITM 只提供 http/1.1，Chrome 不建 h2 会话，
+        // 上游 RST_STREAM(INTERNAL_ERROR) 不会再表现为 ERR_HTTP2_PROTOCOL_ERROR
+        logger.i('[${channelContext.clientChannel?.id}] $serviceName force http/1.1 (h1OnlyHosts)');
+        supportedProtocols = ['http/1.1'];
+      } else if (selectedProtocol != null) {
         supportedProtocols = [selectedProtocol];
       } else if (remoteChannel != null && remoteChannel.isSsl) {
         // 上游已完成握手但未选择 ALPN（h1-only 服务器/中间盒）：
