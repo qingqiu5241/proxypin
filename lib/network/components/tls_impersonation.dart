@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:proxypin/network/bin/configuration.dart';
 import 'package:proxypin/network/channel/host_port.dart';
+import 'package:proxypin/network/components/h1_only.dart';
 import 'package:proxypin/network/http/http.dart';
 import 'package:proxypin/network/util/logger.dart';
 import 'package:proxypin/network/util/real_dns.dart';
@@ -38,6 +39,9 @@ class TlsImpersonation {
     try {
       final helperRequest = await client.postUrl(Uri.parse('http://127.0.0.1:18787/request'));
       helperRequest.headers.contentType = ContentType.json;
+      // h1Only 域名必须让 helper 也走 h1：否则 ALPN 会协商 h2，上游对 h2
+      // 一律 RST_STREAM，h1OnlyHosts 在开了 TLS 伪装的站点上等于失效。
+      final forceH1 = H1Only.match(await Configuration.instance, Uri.tryParse(request.requestUrl)?.host);
       final payload = jsonEncode({
         'method': request.method.name,
         'url': request.requestUrl,
@@ -45,6 +49,7 @@ class TlsImpersonation {
         'body': base64Encode(request.body ?? []),
         'proxy': _proxyUrl(proxyInfo),
         'impersonate': impersonate,
+        'http1': forceH1,
         'timeout': 30,
       });
       final payloadBytes = utf8.encode(payload);
